@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -13,6 +14,8 @@ from urllib3.connection import NewConnectionError
 
 import hydrusvideodeduplicator.hydrus_api as hydrus_api
 import hydrusvideodeduplicator.hydrus_api.utils as hydrus_api_utils
+
+QUERY_EXAMPLES_URL = "https://hydrusnetwork.github.io/hydrus/developer_api.html#get_files_search_files"
 
 
 class ClientAPIException(Exception):
@@ -31,6 +34,18 @@ class InsufficientPermissions(ClientAPIException):
     """Raise for when Hydrus API key permissions are insufficient."""
 
 
+class InvalidQuery(ClientAPIException):
+    """Raise for when Hydrus doesn't understand a search query."""
+
+
+def get_hydrus_error_message(exc: hydrus_api.APIError) -> str:
+    """Get only the human-readable part of a Hydrus API error, or the whole response if there isn't one."""
+    try:
+        return str(exc.response.json()["error"])
+    except (ValueError, KeyError, TypeError):
+        return str(exc)
+
+
 class HVDClient:
     _log = logging.getLogger("HVDClient")
     _log.setLevel(logging.INFO)
@@ -42,6 +57,13 @@ class HVDClient:
         access_key: str,
         verify_cert: str | None,  # None means do not verify SSL.
     ):
+        # The cert is only used for https.
+        if verify_cert and api_url.lower().startswith("https") and not Path(verify_cert).exists():
+            raise ClientAPIException(
+                "TLS cert not found. Check the path set by '--verify-cert' or 'REQUESTS_CA_BUNDLE'.",
+                f"There is no file or directory at '{verify_cert}'.",
+            )
+
         self.client = hydrus_api.Client(access_key=access_key, api_url=api_url, verify_cert=verify_cert)
         self.file_service_keys = (
             [key for key in file_service_keys if key.strip()]
@@ -62,7 +84,11 @@ class HVDClient:
         return file_service_keys
 
     def verify_file_service_keys(self) -> None:
-        """Verify that the supplied file_service_key is a valid key for a local file service."""
+        """
+        Verify that the supplied file service keys are valid keys for local file services.
+
+        Throws ClientAPIException if any are not.
+        """
         valid_service_types = [
             hydrus_api.ServiceType.ALL_LOCAL_FILES,
             hydrus_api.ServiceType.FILE_DOMAIN,
@@ -72,11 +98,18 @@ class HVDClient:
         for file_service_key in self.file_service_keys:
             file_service = services["services"].get(file_service_key)
             if file_service is None:
-                raise KeyError(f"Invalid file service key: '{file_service_key}'")
+                raise ClientAPIException(
+                    "Invalid file service key. Copy the key from Hydrus. "
+                    "(hint: services -> review -> copy service key)",
+                    f"There is no service in Hydrus with the key '{file_service_key}'.",
+                )
 
             service_type = file_service.get("type")
             if service_type not in valid_service_types:
-                raise KeyError("File service key must be a local file service")
+                raise ClientAPIException(
+                    "Invalid file service key. It must be for a local file service, e.g. 'my files'.",
+                    f"The service with the key '{file_service_key}' is not a local file service.",
+                )
 
     def get_hydrus_api_version(self) -> str:
         api_version_req = self.client.get_api_version()
@@ -109,15 +142,25 @@ class HVDClient:
         Get video hashes from Hydrus from a list of search tags.
 
         Get video hashes that have the given search tags.
+
+        Throws InvalidQuery if Hydrus can't understand the search tags.
         """
-        all_video_hashes = self.client.search_files(
-            tags=search_tags,
-            file_service_keys=self.file_service_keys,
-            file_sort_type=hydrus_api.FileSortType.FILE_SIZE,
-            return_hashes=True,
-            file_sort_asc=True,
-            return_file_ids=False,
-        )["hashes"]
+        try:
+            all_video_hashes = self.client.search_files(
+                tags=search_tags,
+                file_service_keys=self.file_service_keys,
+                file_sort_type=hydrus_api.FileSortType.FILE_SIZE,
+                return_hashes=True,
+                file_sort_asc=True,
+                return_file_ids=False,
+            )["hashes"]
+        except hydrus_api.MissingParameter as exc:  # Any "bad request" response.
+            error = get_hydrus_error_message(exc)
+            raise InvalidQuery(
+                f"Invalid Hydrus query: {error}\n"
+                f"Check it for typos. See these query examples in the Hydrus docs: {QUERY_EXAMPLES_URL}",
+                error,
+            ) from exc
         return all_video_hashes
 
     def reset_potential_duplicates(self, file_hashes: Iterable[str]):

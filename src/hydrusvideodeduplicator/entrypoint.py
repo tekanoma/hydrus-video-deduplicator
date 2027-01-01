@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import logging
 from typing import TYPE_CHECKING, Annotated, List, Optional
 
@@ -10,12 +11,14 @@ from pathlib import Path
 
 import typer
 from rich import print
+from rich.markup import escape
 
 from hydrusvideodeduplicator.__about__ import __version__
 from hydrusvideodeduplicator.client import (
     ClientAPIException,
     FailedHVDClientConnection,
     HVDClient,
+    InvalidQuery,
     create_client,
 )
 from hydrusvideodeduplicator.config import Config
@@ -232,13 +235,37 @@ def main(
         deduper.hydlog.setLevel(logging.DEBUG)
         deduper._DEBUG = True
 
-    num_similar_pairs = deduper.deduplicate(
-        skip_hashing=skip_hashing,
-    )
-
-    db.close()
+    try:
+        num_similar_pairs = deduper.deduplicate(
+            skip_hashing=skip_hashing,
+        )
+    except InvalidQuery as exc:
+        # Queries can contain square brackets, which would be treated as formatting if they aren't escaped.
+        print_and_log(logger, escape(exc.pretty_msg), logging.ERROR)
+        exit_from_failure()
+    finally:
+        db.close()
 
     return num_similar_pairs
+
+
+def print_options_on_crash(func):
+    """Print the options that were used if there is an unexpected error because they're useful in bug reports."""
+
+    @functools.wraps(func)
+    def wrapper(**options):
+        try:
+            return func(**options)
+        except typer.Exit:
+            raise  # Not a crash.
+        except Exception:
+            # Never print the API key. The paths are left out because they can contain the user's name.
+            private = ("api_key", "dedup_database_dir", "verify_cert")
+            used_options = ", ".join(f"{name}={value}" for name, value in options.items() if name not in private)
+            print(f"Options: {escape(used_options)}", file=sys.stderr)
+            raise
+
+    return wrapper
 
 
 def run_main(gui: bool, is_executable: bool):
@@ -246,7 +273,7 @@ def run_main(gui: bool, is_executable: bool):
     if loaded_dotenv:
         # Note: This doesn't mean any values were actually loaded from the .env file.
         print(f"Config file found: '{find_dotenv()}'")
-    if gui or bool(int(config.hvd_gui)):
+    if gui or config.hvd_gui:
         try:
             from hydrusvideodeduplicator.gui.gui import gui_main
         except ImportError as exc:
@@ -259,7 +286,7 @@ def run_main(gui: bool, is_executable: bool):
 
         gui_main(config)
     else:
-        # Allow launching the GUI via CLI using --gui. This is required before the typer.run()
+        # Allow launching the GUI via CLI using --gui. This is required before running typer
         # because the typer checks if arguments exist, but we don't need any of the args for the GUI
         # to run.
         if len(sys.argv) > 1 and sys.argv[1] == "--gui":
@@ -276,9 +303,18 @@ def run_main(gui: bool, is_executable: bool):
             gui_main(config)
         else:
             try:
-                typer.run(main)
+                # This is the same as typer.run() but without local variables in the output of unexpected errors.
+                # They can contain the API key and users may share that output in bug reports which would be bad.
+                app = typer.Typer(add_completion=False, pretty_exceptions_show_locals=False)
+                app.command()(print_options_on_crash(main))
+                app()
             except KeyboardInterrupt as exc:
                 raise typer.Exit(-1) from exc
+            except Exception as exc:
+                # The program crashed. Print the error now because the Windows exe pauses below and its window closes
+                # right after that. Python would only print the error after the pause so it couldn't be read in time.
+                sys.excepthook(type(exc), exc, exc.__traceback__)
+                raise SystemExit(1) from exc  # Exit without printing the error a second time.
             finally:
                 if is_executable:
                     # Hang the console window for the CLI exe, because 99% of users will be running this

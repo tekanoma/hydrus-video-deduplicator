@@ -14,12 +14,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.14"
 
@@ -61,4 +61,4 @@ jobs:
       run: ls -R dist/
 
     - name: Publish package
-      uses: pypa/gh-action-pypi-publish@2442bad8f54b06a326f3030ef5e6a7a674118557
+      uses: pypa/gh-action-pypi-publish@291acab77c1c711c0667da4695ad2f428dcf00f3
